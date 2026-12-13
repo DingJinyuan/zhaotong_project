@@ -1,0 +1,6 @@
+data/
+__pycache__/
+*.pyc
+启动错误.log
+dist/
+build/
