@@ -24,6 +24,8 @@ class Acceptance(unittest.TestCase):
         self.user = self.person('001')
 
     def post(self, client, url, **data):
+        if url.endswith('/delete'):
+            data.setdefault('confirm', '1')
         client.get('/')
         with client.session_transaction() as s:
             data['csrf'] = s['csrf']
@@ -113,6 +115,34 @@ class Acceptance(unittest.TestCase):
     def test_calendar_edges(self):
         for day, expected in [('2026-12-09', '2026-12-09'), ('2026-12-10', '2026-12-24'), ('2026-12-25', '2027-01-09'), ('2028-02-29', '2028-03-09')]:
             self.assertEqual(self.module.batch_at(datetime.fromisoformat(day+'T12:00:00+08:00')), expected)
+
+    def test_password_change_revokes_other_admin_sessions(self):
+        other = self.app.test_client()
+        self.post(other, '/admin/login', password='test-password')
+        bad = self.post(self.admin, '/admin/password', old_password='wrong', password='new-password', repeat='new-password')
+        self.assertEqual(bad.status_code, 400)
+        good = self.post(self.admin, '/admin/password', old_password='test-password', password='new-password', repeat='new-password')
+        self.assertIn('密码已修改', good.text)
+        self.assertEqual(other.get('/admin/export').status_code, 403)
+        self.post(self.admin, '/admin/login', password='test-password')
+        self.assertEqual(self.admin.get('/admin/export').status_code, 403)
+        self.post(self.admin, '/admin/login', password='new-password')
+        self.assertEqual(self.admin.get('/admin').status_code, 200)
+
+    def test_correct_identity_and_confirm_delete(self):
+        self.submit()
+        denied = self.post(self.user, '/admin/person', person_id='1', employee_no='001', name='新姓名', department='新部门')
+        self.assertEqual(denied.status_code, 403)
+        response = self.post(self.admin, '/admin/person', person_id='1', employee_no='001', name='新姓名', department='新部门')
+        self.assertIn('资料已更新', response.text)
+        self.assertIn('新姓名', self.user.get('/').text)
+        self.assertEqual(len(self.rows()), 1)
+        with self.user.session_transaction() as s:
+            token = s['csrf']
+        self.assertEqual(self.user.post('/request/1/delete', data={'csrf': token}).status_code, 400)
+        self.assertEqual(len(self.rows()), 1)
+        self.post(self.user, '/request/1/delete')
+        self.assertEqual(len(self.rows()), 0)
 
     def test_same_person_concurrent_and_bulk_reverse(self):
         a, b = self.person('005'), self.person('005')

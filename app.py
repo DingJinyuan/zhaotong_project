@@ -89,6 +89,7 @@ def create_app(data_dir=None, password=None, clock=None):
         CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY,time TEXT,actor TEXT,action TEXT,detail TEXT);
         ''')
         db.execute('INSERT OR IGNORE INTO settings VALUES(?,?)', ('secret', secrets.token_hex(32)))
+        db.execute('INSERT OR IGNORE INTO settings VALUES(?,?)', ('admin_generation', secrets.token_hex(24)))
         if password is not None and not db.execute("SELECT 1 FROM settings WHERE key='password'").fetchone():
             if len(password) < 8:
                 raise ValueError('密码至少 8 位。')
@@ -138,6 +139,11 @@ def create_app(data_dir=None, password=None, clock=None):
     @app.before_request
     def protect():
         session.setdefault('csrf', secrets.token_hex(24))
+        if session.get('admin'):
+            with db_read() as db:
+                generation = db.execute("SELECT value FROM settings WHERE key='admin_generation'").fetchone()[0]
+            if session.get('admin_generation') != generation:
+                session.pop('admin', None)
         if request.path.startswith('/admin') and request.path != '/admin/login' and not session.get('admin'):
             if request.path == '/admin' and request.method == 'GET':
                 return redirect('/admin/login')
@@ -235,6 +241,8 @@ def create_app(data_dir=None, password=None, clock=None):
                 if r['status']!='申领中' or now()>=end(r['batch']):
                     raise ValueError('记录已截单或已经可领取，请联系助理修改。')
             if action=='delete':
+                if request.form.get('confirm') != '1':
+                    raise ValueError('请先勾选“确认删除”，再点击删除按钮。')
                 db.execute('DELETE FROM requests WHERE id=?',(rid,))
             else:
                 amount = count(request.form.get('quantity'))
@@ -257,11 +265,45 @@ def create_app(data_dir=None, password=None, clock=None):
                 if valid:
                     session.clear()
                     session.update(admin=True,csrf=secrets.token_hex(24))
+                    session['admin_generation'] = db.execute("SELECT value FROM settings WHERE key='admin_generation'").fetchone()[0]
                 audit(db,'管理员登录' if valid else '登录失败',ip)
             if valid:
                 return redirect('/admin')
             flash('管理员密码不正确，请重新输入。')
         return page('login')
+
+    @app.post('/admin/password')
+    def change_password():
+        password = request.form.get('password', '')
+        if not 8 <= len(password) <= 128 or password != request.form.get('repeat'):
+            raise ValueError('新密码须为 8 至 128 位，且两次填写一致。')
+        with write(True) as db:
+            stored = db.execute("SELECT value FROM settings WHERE key='password'").fetchone()
+            if not stored or not check_password_hash(stored[0], request.form.get('old_password', '')):
+                raise ValueError('原密码不正确，密码未修改。')
+            db.execute("UPDATE settings SET value=? WHERE key='password'", (generate_password_hash(password),))
+            db.execute("UPDATE settings SET value=? WHERE key='admin_generation'", (secrets.token_hex(24),))
+            audit(db, '修改管理员密码', '已使全部后台登录失效；未记录密码内容')
+        session.clear()
+        flash('密码已修改，请用新密码重新登录。')
+        return redirect('/admin/login')
+
+    @app.post('/admin/person')
+    def correct_person():
+        pid = request.form.get('person_id')
+        number = field(request.form.get('employee_no'), '工号', 40)
+        name = field(request.form.get('name'), '姓名', 40)
+        department = field(request.form.get('department'), '部门', 80)
+        with write() as db:
+            old = db.execute('SELECT * FROM people WHERE id=?', (pid,)).fetchone()
+            if not old:
+                raise ValueError('人员不存在，请刷新后重新选择。')
+            if db.execute('SELECT 1 FROM people WHERE employee_no=? AND id<>?', (number, pid)).fetchone():
+                raise ValueError('该工号已由另一人使用，请核对，原资料未修改。')
+            db.execute('UPDATE people SET employee_no=?,name=?,department=? WHERE id=?', (number, name, department, pid))
+            audit(db, '纠正人员资料', f'原资料 {dict(old)}；新资料 {number} / {name} / {department}')
+        flash('资料已更新，原有需求仍保留。')
+        return redirect('/admin#people')
 
     @app.get('/admin')
     def admin():
@@ -413,7 +455,7 @@ PAGE='''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="view
 <style>body{font:16px/1.6 "Microsoft YaHei",sans-serif;background:#f4f6f9;color:#26354a;margin:24px}main{max-width:1200px;margin:auto}section{background:white;border:1px solid #ddd;padding:20px;margin:20px 0;border-radius:8px}h1{font-size:26px}h2{font-size:20px}input,select,textarea,button{font:inherit;padding:7px;max-width:100%;box-sizing:border-box}label{display:inline-block;margin:6px}button{background:#225cba;color:white;border:0;border-radius:4px;cursor:pointer}button:disabled{background:#ddd;color:#666;cursor:not-allowed}.tag{display:inline-block;padding:3px 9px;border-radius:5px}.pending{background:#e0eaff;color:#174b99}.ready{background:#d7f4df;color:#175d30}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;border-bottom:1px solid #ddd;padding:10px;vertical-align:top}.scroll{overflow:auto}.muted{color:#606c7b;font-size:13px}.note{white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer}a{color:#225cba}.small{width:85px}textarea{width:160px}fieldset{border:0;padding:0}</style><main><h1>办公用品申领小助手</h1><nav><a href="/">同事首页</a> · <a href="/admin">管理员</a></nav>
 {% macro token() %}<input type="hidden" name="csrf" value="{{session.csrf}}">{% endmacro %}
 {% macro options(items) %}{% for i in items if i.active %}<option value="{{i.id}}">{{i.code}} {{i.name}} {{i.spec}}（{{i.unit}}）</option>{% endfor %}{% endmacro %}
-{% macro edit(r,disabled=false) %}<details {% if disabled %}open{% endif %}><summary>修改 / 删除</summary><form method="post" action="/request/{{r.id}}/edit">{{token()}}<fieldset {% if disabled %}disabled{% endif %}><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="{{r.quantity}}" required></label><label>备注 <textarea name="note" maxlength="2000">{{r.note}}</textarea></label><button>保存修改</button></fieldset></form><form method="post" action="/request/{{r.id}}/delete">{{token()}}<button {% if disabled %}disabled{% endif %}>删除这条记录</button></form></details>{% endmacro %}
+{% macro edit(r,disabled=false) %}<details {% if disabled %}open{% endif %}><summary>修改 / 删除</summary><form method="post" action="/request/{{r.id}}/edit">{{token()}}<fieldset {% if disabled %}disabled{% endif %}><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="{{r.quantity}}" required></label><label>备注 <textarea name="note" maxlength="2000">{{r.note}}</textarea></label><button>保存修改</button></fieldset></form><form method="post" action="/request/{{r.id}}/delete">{{token()}}<label><input type="checkbox" name="confirm" value="1" required {% if disabled %}disabled{% endif %}>确认删除，无法撤回</label><button {% if disabled %}disabled{% endif %}>删除这条记录</button></form></details>{% endmacro %}
 {% for msg in get_flashed_messages() %}<section role="status">{{msg}}</section>{% endfor %}
 {% if view=='error' %}<section role="alert"><h2>暂时无法完成操作</h2><p>{{error}}</p><a href="/">返回同事首页</a> · <a href="/admin">返回后台</a></section>
 {% elif view=='login' %}<section><h2>管理员登录</h2><form method="post">{{token()}}<label>管理员密码 <input type="password" name="password" required autocomplete="current-password"></label><button>进入后台</button></form><p>密码在服务器首次启动时设置。</p></section>
@@ -426,7 +468,11 @@ PAGE='''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="view
 <section><details><summary>管理员新增 / 补录需求</summary><p>同事先登记。截单后新增自动标记补录。</p><form method="post" action="/admin/supplement">{{token()}}<label>批次截单日 <input type="date" name="batch" value="{{batch}}" required></label><label>同事工号 <select name="employee_no" required>{% for p in people %}<option value="{{p.employee_no}}">{{p.employee_no}} {{p.name}}</option>{% endfor %}</select></label><label>物品 <select name="item_id" required>{{options(items)}}</select></label><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="1" required></label><label>备注 <input name="note" maxlength="500"></label><button>保存需求</button></form></details></section>
 <section id="catalog"><h2>物品目录</h2><p>输入已有编号可修改物品；下架保留历史。</p><form method="post" action="/admin/item">{{token()}}<label>编号 <input name="code" maxlength="40" required></label><label>名称 <input name="name" maxlength="100" required></label><label>规格 <input name="spec" maxlength="100"></label><label>单位 <input name="unit" maxlength="20" required></label><label>状态 <select name="active"><option value="1">上架</option><option value="0">下架</option></select></label><button>新增 / 保存修改</button></form><p><a href="/admin/template">下载 Excel 导入模板</a>（编号列用文本格式，以保留开头的 0）</p><form method="post" action="/admin/import" enctype="multipart/form-data">{{token()}}<input type="file" name="file" accept=".xlsx" required><button>导入目录</button></form><div class="scroll"><table><tr><th>编号</th><th>名称</th><th>规格</th><th>单位</th><th>状态</th></tr>{% for i in items %}<tr><td>{{i.code}}</td><td>{{i.name}}</td><td>{{i.spec}}</td><td>{{i.unit}}</td><td>{{'上架' if i.active else '下架'}}</td></tr>{% endfor %}</table></div></section>
 <section><details><summary>操作日志（最近 200 条，数据库保留全部）</summary><div class="scroll"><table><tr><th>北京时间</th><th>操作人</th><th>操作</th><th>详情</th></tr>{% for l in logs %}<tr><td>{{l.time}}</td><td>{{l.actor}}</td><td>{{l.action}}</td><td class="note">{{l.detail}}</td></tr>{% endfor %}</table></div></details></section>
-{% endif %}<footer class="muted">公司内网使用 · 数据保存在程序旁的 data 文件夹 · 阶段 1 验收版</footer></main></html>'''
+{% endif %}
+{% if view=='admin' %}
+<section id="people"><details><summary>纠正同事登记资料</summary><p>选择原来登记的人，再填写正确资料。原需求继续保留。</p><form method="post" action="/admin/person">{{token()}}<label>原登记人员 <select name="person_id" required>{% for p in people %}<option value="{{p.id}}">{{p.employee_no}} {{p.name}} / {{p.department}}</option>{% endfor %}</select></label><label>正确工号 <input name="employee_no" maxlength="40" required></label><label>正确姓名 <input name="name" maxlength="40" required></label><label>正确部门 <input name="department" maxlength="80" required></label><button>保存正确资料</button></form></details></section>
+<section><details><summary>修改管理员密码</summary><p>修改后所有后台都要重新登录，同事的身份不受影响。</p><form method="post" action="/admin/password">{{token()}}<label>原密码 <input type="password" name="old_password" required autocomplete="current-password"></label><label>新密码 <input type="password" name="password" minlength="8" maxlength="128" required autocomplete="new-password"></label><label>再次输入新密码 <input type="password" name="repeat" minlength="8" maxlength="128" required autocomplete="new-password"></label><button>修改密码并退出后台</button></form></details></section>
+{% endif %}<footer class="muted">公司内网使用 · 数据保存在程序旁的 data 文件夹 · 阶段 2 验收版</footer></main></html>'''
 
 
 def main():
