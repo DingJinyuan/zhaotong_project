@@ -4,3 +4,6 @@ __pycache__/
 启动错误.log
 dist/
 build/
+*.spec
+package-check-*/
+build-output.log

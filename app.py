@@ -472,10 +472,51 @@ PAGE='''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="view
 {% if view=='admin' %}
 <section id="people"><details><summary>纠正同事登记资料</summary><p>选择原来登记的人，再填写正确资料。原需求继续保留。</p><form method="post" action="/admin/person">{{token()}}<label>原登记人员 <select name="person_id" required>{% for p in people %}<option value="{{p.id}}">{{p.employee_no}} {{p.name}} / {{p.department}}</option>{% endfor %}</select></label><label>正确工号 <input name="employee_no" maxlength="40" required></label><label>正确姓名 <input name="name" maxlength="40" required></label><label>正确部门 <input name="department" maxlength="80" required></label><button>保存正确资料</button></form></details></section>
 <section><details><summary>修改管理员密码</summary><p>修改后所有后台都要重新登录，同事的身份不受影响。</p><form method="post" action="/admin/password">{{token()}}<label>原密码 <input type="password" name="old_password" required autocomplete="current-password"></label><label>新密码 <input type="password" name="password" minlength="8" maxlength="128" required autocomplete="new-password"></label><label>再次输入新密码 <input type="password" name="repeat" minlength="8" maxlength="128" required autocomplete="new-password"></label><button>修改密码并退出后台</button></form></details></section>
-{% endif %}<footer class="muted">公司内网使用 · 数据保存在程序旁的 data 文件夹 · 阶段 2 验收版</footer></main></html>'''
+{% endif %}<footer class="muted">公司内网使用 · 数据保存在程序旁的 data 文件夹 · 阶段 3 交付版</footer></main></html>'''
+
+
+def package_check():
+    """在临时目录验证打包后的组件和外置数据库，不接触正式 data。"""
+    import tempfile
+    import urllib.request
+    from waitress import create_server
+    with tempfile.TemporaryDirectory(prefix='package-check-', dir=BASE) as temp:
+        folder = Path(temp) / 'data'
+        application = create_app(folder, password=secrets.token_urlsafe(20))
+        with closing(sqlite3.connect(folder / 'office.db')) as db:
+            db.execute("INSERT INTO people(employee_no,name,department) VALUES('CHECK','打包自检','临时测试')")
+            db.commit()
+        application = create_app(folder)
+        server = create_server(application, host='127.0.0.1', port=0)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:'+str(server.effective_port), timeout=10) as response:
+                assert response.status == 200 and '办公用品申领小助手' in response.read().decode('utf-8')
+            with closing(sqlite3.connect(folder / 'office.db')) as db:
+                assert db.execute('SELECT COUNT(*) FROM people').fetchone()[0] == 1
+            with application.test_client() as client:
+                client.get('/')
+                with client.session_transaction() as s:
+                    s['admin'] = True
+                    with closing(sqlite3.connect(folder / 'office.db')) as db:
+                        s['admin_generation'] = db.execute("SELECT value FROM settings WHERE key='admin_generation'").fetchone()[0]
+                response = client.get('/admin/template')
+                assert response.status_code == 200
+                book = load_workbook(io.BytesIO(response.data))
+                assert book.active.cell(1, 1).value == '物品编号'
+                book.close()
+        finally:
+            server.close()
+            server.task_dispatcher.shutdown()
+            thread.join(timeout=3)
+    print('PACKAGE_CHECK_OK: 外置数据库、重新打开、网页访问、Excel 组件均通过。')
 
 
 def main():
+    if '--self-check' in sys.argv:
+        package_check()
+        return
     from waitress import serve
     folder=BASE/'data'
     folder.mkdir(exist_ok=True)
@@ -508,4 +549,6 @@ if __name__=='__main__':
     except Exception:
         logging.exception('启动失败')
         print('启动未成功：请检查 8080 是否被占用、程序目录能否写入、组件是否安装。详细原因已记入“启动错误.log”。')
+        if '--self-check' not in sys.argv and sys.stdin.isatty():
+            input('按回车关闭窗口。')
         sys.exit(1)
