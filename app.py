@@ -2,6 +2,7 @@
 import getpass
 import io
 import logging
+import re
 import secrets
 import sqlite3
 import sys
@@ -44,6 +45,11 @@ def count(value):
     if not s.isascii() or not s.isdecimal() or not 1 <= int(s) <= 99999:
         raise ValueError('数量请输入 1 到 99999 的整数。')
     return int(s)
+
+
+def item_order(item):
+    return tuple((1, int(part)) if part.isascii() and part.isdecimal() else (0, part.casefold())
+                 for part in re.split(r'([0-9]+)', item['code'])) + ((2, item['code']),)
 
 
 def field(value, label, limit=100, optional=False):
@@ -177,7 +183,7 @@ def create_app(data_dir=None, password=None, clock=None):
         with db_read() as db:
             p = db.execute('SELECT * FROM people WHERE id=?', (session.get('person'),)).fetchone()
             rows = db.execute('SELECT * FROM requests WHERE person_id=? ORDER BY batch DESC,id DESC', (p['id'],)).fetchall() if p else []
-            items = db.execute('SELECT * FROM items WHERE active=1 ORDER BY code').fetchall()
+            items = sorted(db.execute('SELECT * FROM items WHERE active=1').fetchall(), key=item_order)
         return page('home', person=p, rows=rows, items=items, batch=batch_at(now()),
                     reason=lambda r: '已经可领取，请到助理工位拿' if r['status']=='可领取' else ('本批次已截单，请联系助理修改' if now()>=end(r['batch']) else ''))
 
@@ -317,7 +323,7 @@ def create_app(data_dir=None, password=None, clock=None):
                     sql+=' AND '+column+'=?'
                     args.append(request.args[name])
             rows = db.execute(sql+' ORDER BY r.id DESC',args).fetchall()
-            items = db.execute('SELECT * FROM items ORDER BY code').fetchall()
+            items = sorted(db.execute('SELECT * FROM items').fetchall(), key=item_order)
             people = db.execute('SELECT * FROM people ORDER BY employee_no').fetchall()
             logs = db.execute('SELECT * FROM audits ORDER BY id DESC LIMIT 200').fetchall()
         return page('admin',batch=key,batches=batches,rows=rows,items=items,people=people,logs=logs)
@@ -329,6 +335,32 @@ def create_app(data_dir=None, password=None, clock=None):
             db.execute('INSERT INTO items(code,name,spec,unit,active) VALUES(?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET name=excluded.name,spec=excluded.spec,unit=excluded.unit,active=excluded.active',record)
             audit(db,'维护物品目录',record)
         flash('目录已保存。')
+        return redirect('/admin#catalog')
+
+    @app.post('/admin/items/bulk')
+    def bulk_items():
+        ids = list(dict.fromkeys(request.form.getlist('ids')))
+        action = request.form.get('action')
+        if not ids or len(ids) > 500 or action not in ('delete', 'deactivate'):
+            raise ValueError('请勾选 1 至 500 项物品，并选择批量删除或下架。')
+        if request.form.get('confirm') != '1':
+            raise ValueError('请先勾选确认，再执行批量操作。')
+        with write(True) as db:
+            rows = db.execute('SELECT * FROM items WHERE id IN ('+','.join('?' for _ in ids)+')', ids).fetchall()
+            if len(rows) != len(ids):
+                raise ValueError('目录已经变化，请刷新后重新勾选；此次未修改物品。')
+            changed, skipped = 0, 0
+            for item in rows:
+                if action == 'delete' and db.execute('SELECT 1 FROM requests WHERE item_id=? LIMIT 1', (item['id'],)).fetchone():
+                    skipped += 1
+                    continue
+                if action == 'delete':
+                    db.execute('DELETE FROM items WHERE id=?', (item['id'],))
+                else:
+                    db.execute('UPDATE items SET active=0 WHERE id=?', (item['id'],))
+                changed += 1
+                audit(db, '批量删除物品' if action == 'delete' else '批量下架物品', dict(item))
+        flash(f'已删除 {changed} 项；{skipped} 项已有申领记录，未删除，请使用下架。' if action == 'delete' else f'已下架 {changed} 项，历史需求保留。')
         return redirect('/admin#catalog')
 
     @app.post('/admin/supplement')
@@ -452,21 +484,21 @@ def create_app(data_dir=None, password=None, clock=None):
 
 
 PAGE='''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>办公用品申领小助手</title>
-<style>body{font:16px/1.6 "Microsoft YaHei",sans-serif;background:#f4f6f9;color:#26354a;margin:24px}main{max-width:1200px;margin:auto}section{background:white;border:1px solid #ddd;padding:20px;margin:20px 0;border-radius:8px}h1{font-size:26px}h2{font-size:20px}input,select,textarea,button{font:inherit;padding:7px;max-width:100%;box-sizing:border-box}label{display:inline-block;margin:6px}button{background:#225cba;color:white;border:0;border-radius:4px;cursor:pointer}button:disabled{background:#ddd;color:#666;cursor:not-allowed}.tag{display:inline-block;padding:3px 9px;border-radius:5px}.pending{background:#e0eaff;color:#174b99}.ready{background:#d7f4df;color:#175d30}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;border-bottom:1px solid #ddd;padding:10px;vertical-align:top}.scroll{overflow:auto}.muted{color:#606c7b;font-size:13px}.note{white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer}a{color:#225cba}.small{width:85px}textarea{width:160px}fieldset{border:0;padding:0}</style><main><h1>办公用品申领小助手</h1><nav><a href="/">同事首页</a> · <a href="/admin">管理员</a></nav>
+<style>body{font:16px/1.6 "Microsoft YaHei",sans-serif;background:#f4f6f9;color:#26354a;margin:24px}main{max-width:1200px;margin:auto}section{background:white;border:1px solid #ddd;padding:20px;margin:20px 0;border-radius:8px}h1{font-size:26px}h2{font-size:20px}input,select,textarea,button{font:inherit;padding:7px;max-width:100%;box-sizing:border-box}label{display:inline-block;margin:6px}button{background:#225cba;color:white;border:0;border-radius:4px;cursor:pointer}button:disabled{background:#ddd;color:#666;cursor:not-allowed}.tag{display:inline-block;padding:3px 9px;border-radius:5px}.pending{background:#e0eaff;color:#174b99}.ready{background:#d7f4df;color:#175d30}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;border-bottom:1px solid #ddd;padding:10px;vertical-align:top}.scroll{overflow:auto}.muted{color:#606c7b;font-size:13px}.note{white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer}a{color:#225cba}.small{width:85px}textarea{width:160px}fieldset{border:0;padding:0}.employee-edit .edit-fields{display:flex;flex-direction:column;align-items:flex-start;gap:8px}.employee-edit .edit-fields label{display:flex;align-items:center;gap:10px;margin:0}.employee-edit .edit-fields input,.employee-edit .edit-fields textarea{width:180px;height:44px;min-height:44px;margin:0;resize:none;box-sizing:border-box;border:1px solid #aeb9c8;border-radius:4px}</style><main><h1>办公用品申领小助手</h1><nav><a href="/">同事首页</a> · <a href="/admin">管理员</a></nav>
 {% macro token() %}<input type="hidden" name="csrf" value="{{session.csrf}}">{% endmacro %}
-{% macro options(items) %}{% for i in items if i.active %}<option value="{{i.id}}">{{i.code}} {{i.name}} {{i.spec}}（{{i.unit}}）</option>{% endfor %}{% endmacro %}
-{% macro edit(r,disabled=false) %}<details {% if disabled %}open{% endif %}><summary>修改 / 删除</summary><form method="post" action="/request/{{r.id}}/edit">{{token()}}<fieldset {% if disabled %}disabled{% endif %}><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="{{r.quantity}}" required></label><label>备注 <textarea name="note" maxlength="2000">{{r.note}}</textarea></label><button>保存修改</button></fieldset></form><form method="post" action="/request/{{r.id}}/delete">{{token()}}<label><input type="checkbox" name="confirm" value="1" required {% if disabled %}disabled{% endif %}>确认删除，无法撤回</label><button {% if disabled %}disabled{% endif %}>删除这条记录</button></form></details>{% endmacro %}
+{% macro options(items) %}{% for i in items if i.active %}<option value="{{i.id}}">编号：{{i.code}}｜名称：{{i.name}}｜规格：{{i.spec or "—"}}｜单位：{{i.unit}}</option>{% endfor %}{% endmacro %}
+{% macro edit(r,disabled=false) %}<details {% if disabled %}open{% endif %}><summary>修改 / 删除</summary><form method="post" action="/request/{{r.id}}/edit">{{token()}}<fieldset class="edit-fields" {% if disabled %}disabled{% endif %}><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="{{r.quantity}}" required></label><label>备注 <textarea name="note" maxlength="2000">{{r.note}}</textarea></label><button>保存修改</button></fieldset></form><form method="post" action="/request/{{r.id}}/delete">{{token()}}<label><input type="checkbox" name="confirm" value="1" required {% if disabled %}disabled{% endif %}>确认删除，无法撤回</label><button {% if disabled %}disabled{% endif %}>删除这条记录</button></form></details>{% endmacro %}
 {% for msg in get_flashed_messages() %}<section role="status">{{msg}}</section>{% endfor %}
 {% if view=='error' %}<section role="alert"><h2>暂时无法完成操作</h2><p>{{error}}</p><a href="/">返回同事首页</a> · <a href="/admin">返回后台</a></section>
 {% elif view=='login' %}<section><h2>管理员登录</h2><form method="post">{{token()}}<label>管理员密码 <input type="password" name="password" required autocomplete="current-password"></label><button>进入后台</button></form><p>密码在服务器首次启动时设置。</p></section>
 {% elif view=='home' %}<section><h2>本批次截单：{{batch}} 24:00</h2><p>每月 9 日、24 日截单，节假日不顺延。蓝色：需求已提交；绿色：可以来助理工位拿。</p></section>
 {% if not person %}<section><h2>先告诉我们您是谁</h2><form method="post" action="/identify">{{token()}}<label>姓名 <input name="name" maxlength="40" required></label><label>工号 <input name="employee_no" maxlength="40" required></label><label>部门 <input name="department" maxlength="80" required></label><button>记住我并开始申领</button></form><p class="muted">本浏览器会记住身份。换电脑填写相同资料可找回记录；资料填错请联系助理。</p></section>
 {% else %}<section><p>{{person.name}} · {{person.employee_no}} · {{person.department}}</p><form method="post" action="/logout">{{token()}}<button>退出 / 换个人</button></form><h2>提报需求</h2><form method="post" action="/request">{{token()}}<input type="hidden" name="batch" value="{{batch}}"><label>物品 <select name="item_id" required><option value="">请选择</option>{{options(items)}}</select></label><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="1" required></label><label>备注 <input name="note" maxlength="500"></label><button {% if not items %}disabled{% endif %}>提交需求</button></form>{% if not items %}<p>目录暂无物品，请联系助理添加。</p>{% endif %}</section>
-<section><h2>我的需求（含历史）</h2><div class="scroll"><table><tr><th>批次截单日</th><th>物品</th><th>数量 / 备注</th><th>状态</th><th>操作</th></tr>{% for r in rows %}<tr><td>{{r.batch}}{% if r.supplement %}<br>补录{% endif %}</td><td>{{r.code}} {{r.name}}<br>{{r.spec}}</td><td>{{r.quantity}} {{r.unit}}<div class="note">{{r.note}}</div></td><td><span class="tag {{'ready' if r.status=='可领取' else 'pending'}}">{{r.status}}</span>{% if r.status=='可领取' %}<p>可以来拿，请到助理工位领取。</p>{% endif %}</td><td>{{edit(r,reason(r))}}<p class="muted">{{reason(r)}}</p></td></tr>{% else %}<tr><td colspan="5">还没有需求。</td></tr>{% endfor %}</table></div></section>{% endif %}
+<section class="employee-edit"><h2>我的需求（含历史）</h2><div class="scroll"><table><tr><th>批次截单日</th><th>物品</th><th>数量 / 备注</th><th>状态</th><th>操作</th></tr>{% for r in rows %}<tr><td>{{r.batch}}{% if r.supplement %}<br>补录{% endif %}</td><td>{{r.code}} {{r.name}}<br>{{r.spec}}</td><td>{{r.quantity}} {{r.unit}}<div class="note">{{r.note}}</div></td><td><span class="tag {{'ready' if r.status=='可领取' else 'pending'}}">{{r.status}}</span>{% if r.status=='可领取' %}<p>可以来拿，请到助理工位领取。</p>{% endif %}</td><td>{{edit(r,reason(r))}}<p class="muted">{{reason(r)}}</p></td></tr>{% else %}<tr><td colspan="5">还没有需求。</td></tr>{% endfor %}</table></div></section>{% endif %}
 {% elif view=='admin' %}<section><h2>管理员后台</h2><form method="post" action="/logout">{{token()}}<button>退出管理员</button></form><p>截单前查看需求，截单后导出申领，物品回来后再改为可领取。</p><form method="get"><label>批次 <select name="batch">{% for b in batches %}<option {% if b==batch %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><label>物品 <select name="item"><option value="">全部</option>{% for i in items %}<option value="{{i.id}}" {% if request.args.get('item')==i.id|string %}selected{% endif %}>{{i.code}} {{i.name}}</option>{% endfor %}</select></label><label>人员 <select name="person"><option value="">全部</option>{% for p in people %}<option value="{{p.id}}" {% if request.args.get('person')==p.id|string %}selected{% endif %}>{{p.employee_no}} {{p.name}}</option>{% endfor %}</select></label><label>状态 <select name="status"><option value="">全部</option>{% for s in ['申领中','可领取'] %}<option {% if request.args.get('status')==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label><button>查看</button></form><p><a href="/admin/export?batch={{batch}}">下载 {{batch}} 批次全部需求的 Excel 汇总</a>（不受页面筛选影响）</p><details><summary>整批物品已回来：全部改为可领取</summary><p>影响 {{batch}} 全批次，包括筛选后隐藏的记录。</p><form method="post" action="/admin/status">{{token()}}<input type="hidden" name="batch" value="{{batch}}"><input type="hidden" name="all" value="1"><input type="hidden" name="status" value="可领取"><button>确认整批全部可领取</button></form></details></section>
 <section><h2>{{batch}} 批次需求</h2><form id="bulk" method="post" action="/admin/status">{{token()}}<input type="hidden" name="batch" value="{{batch}}"><label>勾选后改为 <select name="status"><option>可领取</option><option>申领中</option></select></label><button>保存所选记录状态</button></form><div class="scroll"><table><tr><th>选择</th><th>人员</th><th>物品</th><th>数量 / 备注</th><th>状态</th><th>操作</th></tr>{% for r in rows %}<tr><td><input type="checkbox" name="ids" value="{{r.id}}" form="bulk" aria-label="选择记录 {{r.id}}"></td><td>{{r.person_name}}<br>{{r.employee_no}}<br>{{r.department}}</td><td>{{r.code}} {{r.name}}<br>{{r.spec}}</td><td>{{r.quantity}} {{r.unit}}<div class="note">{{r.note}}</div>{% if r.supplement %}<strong>补录</strong>{% endif %}</td><td><span class="tag {{'ready' if r.status=='可领取' else 'pending'}}">{{r.status}}</span></td><td>{{edit(r)}}</td></tr>{% else %}<tr><td colspan="6">没有符合条件的记录。</td></tr>{% endfor %}</table></div></section>
 <section><details><summary>管理员新增 / 补录需求</summary><p>同事先登记。截单后新增自动标记补录。</p><form method="post" action="/admin/supplement">{{token()}}<label>批次截单日 <input type="date" name="batch" value="{{batch}}" required></label><label>同事工号 <select name="employee_no" required>{% for p in people %}<option value="{{p.employee_no}}">{{p.employee_no}} {{p.name}}</option>{% endfor %}</select></label><label>物品 <select name="item_id" required>{{options(items)}}</select></label><label>数量 <input class="small" name="quantity" type="number" min="1" max="99999" value="1" required></label><label>备注 <input name="note" maxlength="500"></label><button>保存需求</button></form></details></section>
-<section id="catalog"><h2>物品目录</h2><p>输入已有编号可修改物品；下架保留历史。</p><form method="post" action="/admin/item">{{token()}}<label>编号 <input name="code" maxlength="40" required></label><label>名称 <input name="name" maxlength="100" required></label><label>规格 <input name="spec" maxlength="100"></label><label>单位 <input name="unit" maxlength="20" required></label><label>状态 <select name="active"><option value="1">上架</option><option value="0">下架</option></select></label><button>新增 / 保存修改</button></form><p><a href="/admin/template">下载 Excel 导入模板</a>（编号列用文本格式，以保留开头的 0）</p><form method="post" action="/admin/import" enctype="multipart/form-data">{{token()}}<input type="file" name="file" accept=".xlsx" required><button>导入目录</button></form><div class="scroll"><table><tr><th>编号</th><th>名称</th><th>规格</th><th>单位</th><th>状态</th></tr>{% for i in items %}<tr><td>{{i.code}}</td><td>{{i.name}}</td><td>{{i.spec}}</td><td>{{i.unit}}</td><td>{{'上架' if i.active else '下架'}}</td></tr>{% endfor %}</table></div></section>
+<section id="catalog"><h2>物品目录</h2><p>输入已有编号可修改物品；下架保留历史。</p><form method="post" action="/admin/item">{{token()}}<label>编号 <input name="code" maxlength="40" required></label><label>名称 <input name="name" maxlength="100" required></label><label>规格 <input name="spec" maxlength="100"></label><label>单位 <input name="unit" maxlength="20" required></label><label>状态 <select name="active"><option value="1">上架</option><option value="0">下架</option></select></label><button>新增 / 保存修改</button></form><p><a href="/admin/template">下载 Excel 导入模板</a>（编号列用文本格式，以保留开头的 0）</p><form method="post" action="/admin/import" enctype="multipart/form-data">{{token()}}<input type="file" name="file" accept=".xlsx" required><button>导入目录</button></form><form id="catalog-bulk" method="post" action="/admin/items/bulk">{{token()}}<p>勾选下方物品，再选择操作。已有申领记录的物品不能删除，可下架保留历史。</p><label>批量操作 <select name="action"><option value="deactivate">下架所选物品</option><option value="delete">删除所选物品</option></select></label><label><input type="checkbox" name="confirm" value="1" required>确认操作（删除后无法撤回）</label><button>执行批量操作</button></form><div class="scroll"><table><tr><th>选择</th><th>物品编号</th><th>物品名称</th><th>规格</th><th>单位</th><th>状态</th></tr>{% for i in items %}<tr><td><input type="checkbox" name="ids" value="{{i.id}}" form="catalog-bulk" aria-label="选择物品 {{i.code}} {{i.name}}"></td><td><strong>编号：{{i.code}}</strong></td><td>{{i.name}}</td><td>{{i.spec}}</td><td>{{i.unit}}</td><td>{{'上架' if i.active else '下架'}}</td></tr>{% endfor %}</table></div></section>
 <section><details><summary>操作日志（最近 200 条，数据库保留全部）</summary><div class="scroll"><table><tr><th>北京时间</th><th>操作人</th><th>操作</th><th>详情</th></tr>{% for l in logs %}<tr><td>{{l.time}}</td><td>{{l.actor}}</td><td>{{l.action}}</td><td class="note">{{l.detail}}</td></tr>{% endfor %}</table></div></details></section>
 {% endif %}
 {% if view=='admin' %}

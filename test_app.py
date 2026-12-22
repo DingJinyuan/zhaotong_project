@@ -116,6 +116,31 @@ class Acceptance(unittest.TestCase):
         for day, expected in [('2026-12-09', '2026-12-09'), ('2026-12-10', '2026-12-24'), ('2026-12-25', '2027-01-09'), ('2028-02-29', '2028-03-09')]:
             self.assertEqual(self.module.batch_at(datetime.fromisoformat(day+'T12:00:00+08:00')), expected)
 
+    def test_catalog_bulk_operations_preserve_history(self):
+        self.submit()
+        self.post(self.admin, '/admin/item', code='2', name='本子', spec='', unit='本', active='1')
+        denied = self.post(self.user, '/admin/items/bulk', ids=['1', '2'], action='deactivate', confirm='1')
+        self.assertEqual(denied.status_code, 403)
+        missing = self.post(self.admin, '/admin/items/bulk', ids=['2'], action='delete')
+        self.assertEqual(missing.status_code, 400)
+        response = self.post(self.admin, '/admin/items/bulk', ids=['1', '2'], action='deactivate', confirm='1')
+        self.assertIn('已下架 2 项', response.text)
+        self.assertNotIn('编号：2｜名称：本子', self.user.get('/').text)
+        response = self.post(self.admin, '/admin/items/bulk', ids=['1', '2'], action='delete', confirm='1')
+        self.assertIn('已删除 1 项', response.text)
+        self.assertIn('已有申领记录', response.text)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertIn('签字笔', self.user.get('/').text)
+        self.assertEqual(self.post(self.admin, '/admin/items/bulk', ids=['1', '999'], action='delete', confirm='1').status_code, 400)
+
+    def test_catalog_natural_order_and_clear_labels(self):
+        for code in ['10', '2', '1', 'BG10', 'BG2']:
+            self.post(self.admin, '/admin/item', code=code, name='0.5mm红色水笔', spec='', unit='支', active='1')
+        page = self.user.get('/').text
+        labels = [f'编号：{c}｜名称：0.5mm红色水笔' for c in ['1', '2', '10', 'BG2', 'BG10']]
+        positions = [page.index(label) for label in labels]
+        self.assertEqual(positions, sorted(positions))
+
     def test_password_change_revokes_other_admin_sessions(self):
         other = self.app.test_client()
         self.post(other, '/admin/login', password='test-password')
